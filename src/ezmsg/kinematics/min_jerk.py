@@ -51,6 +51,16 @@ speed -- the time-to-go singularity. The floor costs exactness only in the final
 ``min_horizon`` of an undisturbed reach, where everything involved is already
 near zero. ``max_speed_ratio`` clamps the command as a second line of defence.
 
+Neither guard stops a *lagging* effector from being asked to hurry: with the
+deadline fixed at the cue, every re-plan after the nominal duration gets the
+``min_horizon`` floor, and the command rides the speed clamp until the effector
+arrives. :attr:`ReplanDeadline.PROGRESS` moves the deadline instead. Each
+re-plan is given at least the time the nominal reach would have left at the
+effector's remaining distance, so a reach that falls behind is re-planned as
+the slower reach it has become rather than as a sprint to make up time. On
+schedule that time is exactly what remains, so an undisturbed reach is
+unchanged.
+
 Time is passed in rather than read from a clock, so a caller can drive this from
 whatever timebase its data carries -- a stream's sample timestamps, a shared
 network clock, or a recording being replayed offline. Two processes given the
@@ -82,6 +92,7 @@ from enum import Enum
 
 __all__ = [
     "MinJerkReach",
+    "ReplanDeadline",
     "ReplanSeed",
     "begin_reach",
     "plan_position",
@@ -115,6 +126,29 @@ class ReplanSeed(str, Enum):
     MEASURED = "measured"
 
 
+class ReplanDeadline(str, Enum):
+    """How long a re-plan is given to reach the target.
+
+    ``FIXED`` keeps the deadline set at the cue: the nominal duration ``T``. An
+    effector that falls behind is asked to catch up, and once ``T`` has passed
+    every re-plan gets ``min_horizon``, so the command climbs to the speed clamp
+    and stays there until the effector arrives. This is the default.
+
+    ``PROGRESS`` lets the deadline move later, never earlier. At each re-plan it
+    finds the point of the nominal reach with the effector's remaining distance
+    to go and gives the re-plan at least the time the nominal reach has left
+    from there (a whole fresh reach when the effector is further away than the
+    reach began). An effector on schedule is exactly at that point, so nothing
+    changes; a lagging one is re-planned as the slower reach it has become.
+    Use it when the command is a training label or an intent estimate: a label
+    that demands speeds the effector has never shown is one nothing can learn to
+    produce.
+    """
+
+    FIXED = "fixed"
+    PROGRESS = "progress"
+
+
 @dataclass
 class MinJerkReach:
     """State for one minimum-jerk reach.
@@ -138,6 +172,12 @@ class MinJerkReach:
         min_horizon: floor on the remaining time a re-plan is given.
         max_speed: absolute clamp on commanded speed. 0 disables.
         seed: which velocity a re-plan continues from.
+        replan_deadline: whether the deadline stays at ``T`` or moves with
+            progress (see :class:`ReplanDeadline`).
+        deadline: elapsed time by which the current re-plan finishes. Starts at
+            ``T``; only :attr:`ReplanDeadline.PROGRESS` moves it. ``T`` itself
+            is never changed, so :func:`plan_position` stays the reach planned
+            at the cue.
         cmd_vx, cmd_vy: velocity last commanded -- the plan's own motor state.
         cmd_ax, cmd_ay: acceleration last commanded.
         last_x, last_y: effector position at the previous step, for the
@@ -157,6 +197,8 @@ class MinJerkReach:
     min_horizon: float = 0.3
     max_speed: float = 0.0
     seed: ReplanSeed = ReplanSeed.COMMANDED
+    replan_deadline: ReplanDeadline = ReplanDeadline.FIXED
+    deadline: float = 0.0
     cmd_vx: float = 0.0
     cmd_vy: float = 0.0
     cmd_ax: float = 0.0
@@ -180,6 +222,7 @@ def begin_reach(
     min_horizon: float = 0.3,
     max_speed_ratio: float = 2.0,
     seed: ReplanSeed = ReplanSeed.COMMANDED,
+    replan_deadline: ReplanDeadline = ReplanDeadline.FIXED,
 ) -> None:
     """(Re)initialize ``state`` for a reach from a start point to a target.
 
@@ -201,6 +244,9 @@ def begin_reach(
     ``max_speed_ratio`` clamps commanded speed to that multiple of
     ``peak_speed``; 0 disables the clamp. Both guard the same failure -- an
     effector held away from the target while its deadline expires.
+
+    ``replan_deadline`` chooses whether that deadline is fixed at the cue or
+    moves later as the effector falls behind (:class:`ReplanDeadline`).
 
     A degenerate reach -- zero distance, or a non-positive ``peak_speed`` --
     leaves the state inactive rather than raising, so a caller driving this from
@@ -230,6 +276,8 @@ def begin_reach(
     state.min_horizon = max(1e-6, float(min_horizon))
     state.max_speed = max(0.0, float(max_speed_ratio)) * float(peak_speed)
     state.seed = seed
+    state.replan_deadline = ReplanDeadline(replan_deadline)
+    state.deadline = state.T
 
     # A reach starts from rest. Re-planning later continues from whatever the
     # ballistic phase handed over, but the plan's motor state begins at zero.
@@ -277,6 +325,28 @@ def _eval_quintic(v0: float, a0: float, c3: float, c4: float, c5: float, t: floa
     v = v0 + a0 * t + 3.0 * c3 * t2 + 4.0 * c4 * t3 + 5.0 * c5 * t4
     a = a0 + 6.0 * c3 * t + 12.0 * c4 * t2 + 20.0 * c5 * t3
     return v, a
+
+
+def _progress_inverse(s: float) -> float:
+    """``τ`` in ``[0, 1]`` with ``10τ³ - 15τ⁴ + 6τ⁵ = s``. The curve is monotonic,
+    so bisection is exact to the iteration count and needs no derivative."""
+    lo, hi = 0.0, 1.0
+    for _ in range(48):
+        mid = 0.5 * (lo + hi)
+        if mid * mid * mid * (10.0 - 15.0 * mid + 6.0 * mid * mid) < s:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _time_to_go(state: MinJerkReach, pos_x: float, pos_y: float) -> float:
+    """Time the nominal reach has left at the effector's remaining distance."""
+    remaining = math.hypot(state.target_x - float(pos_x), state.target_y - float(pos_y))
+    if remaining >= state.D:
+        # Further out than the reach began: a whole fresh reach over this distance.
+        return state.T * remaining / state.D
+    return state.T * (1.0 - _progress_inverse(1.0 - remaining / state.D))
 
 
 def _ballistic_command(state: MinJerkReach, elapsed: float) -> tuple[float, float, float, float]:
@@ -416,9 +486,15 @@ def step(
     else:
         seed_vx, seed_vy = state.cmd_vx, state.cmd_vy
 
+    if state.replan_deadline is ReplanDeadline.PROGRESS:
+        # Later, never earlier: an effector ahead of schedule keeps its deadline.
+        need = _time_to_go(state, pos_x, pos_y)
+        if state.deadline - elapsed < need:
+            state.deadline = elapsed + need
+
     # Floored so a stalled effector cannot demand unbounded speed as its
     # deadline expires.
-    horizon = state.T - elapsed
+    horizon = state.deadline - elapsed
     if horizon < state.min_horizon:
         horizon = state.min_horizon
 

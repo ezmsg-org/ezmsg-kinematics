@@ -15,7 +15,7 @@ import math
 import pytest
 
 from ezmsg.kinematics import min_jerk
-from ezmsg.kinematics.min_jerk import ReplanSeed
+from ezmsg.kinematics.min_jerk import ReplanDeadline, ReplanSeed
 
 PEAK_SPEED = 300.0
 DISTANCE = 300.0
@@ -550,3 +550,95 @@ class TestNominalTrajectory:
             x += vx * dt
             y += vy * dt + 90.0 * dt
         assert max(gaps) > 0.1 * PEAK_SPEED
+
+
+def _run_following(state, *, follow=1.0, stall_until=None, duration=6.0, dt=1.0 / 100.0):
+    """Effector moves ``follow`` times the command (0 while ``t < stall_until``):
+    a decoder lagging the plan, or holding the effector and then letting go."""
+    x = y = 0.0
+    trace = []
+    for i in range(int(duration / dt)):
+        t = state.t0 + (i + 1) * dt
+        vx, vy = min_jerk.step(state, t, x, y, movement_allowed=True)
+        f = 0.0 if stall_until is not None and t < stall_until else follow
+        x += f * vx * dt
+        y += f * vy * dt
+        trace.append((t, x, y, vx, vy))
+    return trace
+
+
+def _peak(trace):
+    return max(math.hypot(vx, vy) for _t, _x, _y, vx, vy in trace)
+
+
+class TestProgressDeadline:
+    """``ReplanDeadline.PROGRESS``: a reach that falls behind is re-planned as the
+    slower reach it has become, not as a sprint to the original deadline."""
+
+    def test_fixed_is_the_default(self):
+        state = _plan()
+        assert state.replan_deadline is ReplanDeadline.FIXED
+        assert state.deadline == pytest.approx(state.T)
+
+    def test_time_to_go_on_schedule_is_the_time_remaining(self):
+        # The property everything else rests on: at the point of the nominal
+        # reach where the effector is, the deadline already matches.
+        state = _plan()
+        for tau in (0.05, 0.2, 0.5, 0.8, 0.95):
+            x = _canonical_position(tau * state.T, state.T, 0.0, DISTANCE)
+            assert min_jerk._time_to_go(state, x, 0.0) == pytest.approx(state.T * (1.0 - tau), abs=1e-9)
+
+    def test_further_out_than_the_start_gets_a_whole_fresh_reach(self):
+        state = _plan()
+        assert min_jerk._time_to_go(state, -150.0, 0.0) == pytest.approx(state.T * 1.5)
+
+    def test_an_undisturbed_reach_is_unchanged(self):
+        fixed = _run(_plan(ballistic_duration=0.3))
+        progress = _run(_plan(ballistic_duration=0.3, replan_deadline=ReplanDeadline.PROGRESS))
+        worst = max(math.hypot(a[3] - b[3], a[4] - b[4]) for a, b in zip(fixed, progress))
+        assert worst < 0.01 * PEAK_SPEED
+
+    def test_a_lagging_effector_is_not_asked_to_sprint(self):
+        # Moving at half the command: the fixed deadline asks for ever more
+        # speed to catch up; the moving deadline stays near the peak.
+        fixed = _run_following(_plan(ballistic_duration=0.3, max_speed_ratio=0.0), follow=0.5)
+        progress = _run_following(
+            _plan(ballistic_duration=0.3, max_speed_ratio=0.0, replan_deadline=ReplanDeadline.PROGRESS), follow=0.5
+        )
+        assert _peak(fixed) > 1.5 * PEAK_SPEED
+        assert _peak(progress) < 1.1 * PEAK_SPEED
+
+    def test_a_held_effector_gets_a_steady_reach_not_the_clamp(self):
+        state = _plan(ballistic_duration=0.3, max_speed_ratio=0.0, replan_deadline=ReplanDeadline.PROGRESS)
+        trace = _run_following(state, follow=0.0)
+        assert _peak(trace) <= PEAK_SPEED
+        # Still asking to move: the command does not give up on a pinned effector.
+        assert min(math.hypot(vx, vy) for *_, vx, vy in trace[-50:]) > 0.5 * PEAK_SPEED
+
+    def test_released_after_a_stall_it_still_lands_on_the_target(self):
+        state = _plan(ballistic_duration=0.3, replan_deadline=ReplanDeadline.PROGRESS)
+        trace = _run_following(state, stall_until=1.5)
+        assert _peak(trace) <= PEAK_SPEED
+        assert math.hypot(trace[-1][1] - DISTANCE, trace[-1][2]) < 2.0
+
+    def test_the_deadline_moves_later_never_earlier(self):
+        # Ahead of schedule, the reach keeps the deadline it was given.
+        state = _plan(ballistic_duration=0.3, replan_deadline=ReplanDeadline.PROGRESS)
+        _run_following(state, follow=1.3, duration=0.5 * NOMINAL_T)
+        assert state.deadline == pytest.approx(state.T)
+        state = _plan(ballistic_duration=0.3, replan_deadline=ReplanDeadline.PROGRESS)
+        _run_following(state, follow=0.5, duration=0.5 * NOMINAL_T)
+        assert state.deadline > state.T
+
+    def test_the_nominal_reach_is_still_the_one_planned_at_the_cue(self):
+        state = _plan(ballistic_duration=0.3, replan_deadline=ReplanDeadline.PROGRESS)
+        _run_following(state, follow=0.0, duration=3.0)
+        assert state.T == pytest.approx(NOMINAL_T)
+        assert min_jerk.plan_position(state, NOMINAL_T) == pytest.approx((DISTANCE, 0.0))
+
+    def test_begin_reach_resets_the_deadline(self):
+        state = _plan(ballistic_duration=0.3, replan_deadline=ReplanDeadline.PROGRESS)
+        _run_following(state, follow=0.0, duration=3.0)
+        min_jerk.begin_reach(state, 10.0, 0.0, 0.0, DISTANCE, 0.0, PEAK_SPEED, replan_deadline="progress")
+        assert state.deadline == pytest.approx(state.T)
+        assert state.replan_deadline is ReplanDeadline.PROGRESS
