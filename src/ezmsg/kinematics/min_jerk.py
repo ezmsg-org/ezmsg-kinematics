@@ -162,28 +162,29 @@ class MinJerkReach:
         * :func:`reset` is optional; it marks the reach inactive so a later
           :func:`step` returns zero even with ``movement_allowed=True``.
 
-    Fields:
-        t0: timestamp the reach started, in the caller's timebase.
-        start_x, start_y: effector position captured at ``begin_reach``.
-        target_x, target_y: target captured at ``begin_reach``.
-        D: straight-line distance from start to target.
-        T: nominal reach duration. Chosen so peak speed equals ``peak_speed``.
-        ballistic_duration: how long the feedforward phase lasts.
-        min_horizon: floor on the remaining time a re-plan is given.
-        max_speed: absolute clamp on commanded speed. 0 disables.
-        seed: which velocity a re-plan continues from.
-        replan_deadline: whether the deadline stays at ``T`` or moves with
-            progress (see :class:`ReplanDeadline`).
-        deadline: elapsed time by which the current re-plan finishes. Starts at
-            ``T``; only :attr:`ReplanDeadline.PROGRESS` moves it. ``T`` itself
-            is never changed, so :func:`plan_position` stays the reach planned
-            at the cue.
-        cmd_vx, cmd_vy: velocity last commanded -- the plan's own motor state.
-        cmd_ax, cmd_ay: acceleration last commanded.
-        last_x, last_y: effector position at the previous step, for the
-            ``MEASURED`` seed.
-        t_prev: timestamp of the previous step.
-        active: False before ``begin_reach`` or after ``reset``.
+    Reach state
+
+    * ``t0`` — timestamp the reach started, in the caller's timebase.
+    * ``start_x`` and ``start_y`` — effector position captured at ``begin_reach``.
+    * ``target_x`` and ``target_y`` — target captured at ``begin_reach``.
+    * ``D`` — straight-line distance from start to target.
+    * ``T`` — nominal reach duration. Chosen so peak speed equals ``peak_speed``.
+    * ``ballistic_duration`` — how long the feedforward phase lasts.
+    * ``min_horizon`` — floor on the remaining time a re-plan is given.
+    * ``max_speed`` — absolute clamp on commanded speed. 0 disables.
+    * ``seed`` — which velocity a re-plan continues from.
+    * ``replan_deadline`` — whether the deadline stays at ``T`` or moves with
+      progress (see :class:`ReplanDeadline`).
+    * ``deadline`` — elapsed time by which the current re-plan finishes. Starts at
+      ``T``; only :attr:`ReplanDeadline.PROGRESS` moves it. ``T`` itself
+      is never changed, so :func:`plan_position` stays the reach planned
+      at the cue.
+    * ``cmd_vx`` and ``cmd_vy`` — velocity last commanded -- the plan's own motor state.
+    * ``cmd_ax`` and ``cmd_ay`` — acceleration last commanded.
+    * ``last_x`` and ``last_y`` — effector position at the previous step, for the
+      ``MEASURED`` seed.
+    * ``t_prev`` — timestamp of the previous step.
+    * ``active`` — False before ``begin_reach`` or after ``reset``.
     """
 
     t0: float = 0.0
