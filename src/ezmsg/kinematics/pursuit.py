@@ -76,18 +76,19 @@ class PursuitReach:
     :func:`begin_reach` starts (or restarts) a reach, :func:`step` returns a
     velocity, and :func:`reset` marks it inactive.
 
-    Fields:
-        t0: timestamp the reach started, in the caller's timebase.
-        target_x, target_y: target captured at ``begin_reach``.
-        k: gain, 1/s. Inside the clamp radius the distance decays with time
-            constant ``1/k``.
-        max_speed: clamp on the setpoint speed. 0 disables.
-        tau_onset: time constant of the first-order lag between setpoint and
-            command, s. 0 issues the setpoint directly.
-        cmd_vx, cmd_vy: velocity last commanded.
-        t_prev: timestamp of the previous step.
-        active: False before ``begin_reach``, after ``reset``, or for a
-            non-positive gain.
+    Reach state
+
+    * ``t0`` — timestamp the reach started, in the caller's timebase.
+    * ``target_x`` and ``target_y`` — target captured at ``begin_reach``.
+    * ``k`` — gain, 1/s. Inside the clamp radius the distance decays with time
+      constant ``1/k``.
+    * ``max_speed`` — clamp on the setpoint speed. 0 disables.
+    * ``tau_onset`` — time constant of the first-order lag between setpoint and
+      command, s. 0 issues the setpoint directly.
+    * ``cmd_vx`` and ``cmd_vy`` — velocity last commanded.
+    * ``t_prev`` — timestamp of the previous step.
+    * ``active`` — False before ``begin_reach``, after ``reset``, or for a
+      non-positive gain.
     """
 
     t0: float = 0.0
